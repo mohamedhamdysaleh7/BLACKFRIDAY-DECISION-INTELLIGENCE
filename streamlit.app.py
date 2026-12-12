@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """
-dss_project_v — Black Friday Executive DSS (single-file application)
-
-Run:  python dss_project_v.py
-Opens the decision-support dashboard in your browser (PC layout, 1440 wide).
-Options: --port 8765   --no-browser
+dss_project_v — Black Friday Executive DSS (Streamlit Cloud Edition)
 """
-
-import argparse
 import json
-import math
-import random
-import socket
-import statistics
-import threading
-import webbrowser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import streamlit as st
+import streamlit.components.v1 as components
 
-try:
-    import numpy as np
-except Exception:  # pragma: no cover - pure-Python fallback
-    np = None
+st.set_page_config(
+    page_title="Black Friday Executive DSS",
+    page_icon="◆",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-TITLE = "dss_project_v"
+# إخفاء الهوامش الزيادة في Streamlit عشان الداشبورد يملى الشاشة بالكامل
+st.markdown(
+    """
+    <style>
+        .block-container {
+            padding: 0 !important;
+            max-width: 100% !important;
+        }
+        header, footer, #MainMenu {
+            visibility: hidden;
+            height: 0;
+        }
+        iframe {
+            display: block;
+            width: 100%;
+            border: none;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 DEFAULT_PROBLEM = {
     "company": "ABC Private Limited",
@@ -37,188 +48,18 @@ DEFAULT_ALTERNATIVES = [
     {"name": "Beauty",      "revenue": 137.70, "std": 118.56, "orders": 9984,  "unit_cost": 78,  "fixed_cost": 300000},
     {"name": "Sports",      "revenue": 331.18, "std": 285.04, "orders": 9975,  "unit_cost": 195, "fixed_cost": 850000},
 ]
+
 DEFAULT_SETTINGS = {
-    "iterations": 1000, "seed": 42,
-    "demand_min": 75, "demand_max": 125,
-    "p_high": 30, "p_moderate": 45, "p_low": 25,
+    "iterations": 1000,
+    "seed": 42,
+    "demand_min": 75,
+    "demand_max": 125,
+    "p_high": 30,
+    "p_moderate": 45,
+    "p_low": 25,
     "promo_discount": 0,
 }
-# Decision-analysis demand states (fixed multipliers, as in risk.py / app.py)
-STATES = [("High", 1.25), ("Moderate", 1.00), ("Low", 0.75)]
 
-
-# --------------------------------------------------------------------------
-# Calculation engine (formulas preserved from the supplied app.py / risk.py)
-# --------------------------------------------------------------------------
-def _percentile(sorted_vals, q):
-    if not sorted_vals:
-        return 0.0
-    pos = (len(sorted_vals) - 1) * (q / 100.0)
-    lo, hi = math.floor(pos), math.ceil(pos)
-    if lo == hi:
-        return float(sorted_vals[int(pos)])
-    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo))
-
-
-def run_monte_carlo(alternatives, iterations, seed, demand_min_pct, demand_max_pct, discount_factor=1.0):
-    """Seed once, then per alternative (table order): normal revenue draws,
-    uniform order draws, profit = (rev * discount_factor - unit_cost) * orders - fixed_cost."""
-    results = []
-    if np is not None:
-        np.random.seed(int(seed))
-        for alt in alternatives:
-            eff_rev = alt["revenue"] * discount_factor
-            eff_std = alt["std"] * discount_factor
-            sim_rev = np.random.normal(eff_rev, eff_std / np.sqrt(100), iterations)
-            sim_ord = np.random.uniform(demand_min_pct * alt["orders"],
-                                         demand_max_pct * alt["orders"], iterations)
-            profit = (sim_rev - alt["unit_cost"]) * sim_ord - alt["fixed_cost"]
-            results.append({
-                "name": alt["name"],
-                "expected": round(float(np.mean(profit)), 2),
-                "volatility": round(float(np.std(profit)), 2),
-                "var5": round(float(np.percentile(profit, 5)), 2),
-                "loss_probability": round(float(np.mean(profit < 0) * 100), 2),
-                "p5": round(float(np.percentile(profit, 5)), 2),
-                "p95": round(float(np.percentile(profit, 95)), 2),
-                "min": round(float(np.min(profit)), 2),
-                "max": round(float(np.max(profit)), 2),
-                "first_five": [
-                    {"trial": i + 1, "revenue": round(float(sim_rev[i]), 2),
-                     "orders": int(round(float(sim_ord[i]))),
-                     "unit_cost": alt["unit_cost"], "fixed_cost": alt["fixed_cost"],
-                     "profit": round(float(profit[i]), 2)}
-                    for i in range(min(5, iterations))
-                ],
-            })
-    else:  # pure-Python fallback (same formulas; sequence differs from NumPy)
-        rng = random.Random(int(seed))
-        for alt in alternatives:
-            eff_rev = alt["revenue"] * discount_factor
-            eff_std = alt["std"] * discount_factor
-            revs = [rng.gauss(eff_rev, eff_std / math.sqrt(100))
-                    for _ in range(iterations)]
-            ords = [rng.uniform(demand_min_pct * alt["orders"],
-                                 demand_max_pct * alt["orders"])
-                    for _ in range(iterations)]
-            profit = [(r - alt["unit_cost"]) * o - alt["fixed_cost"]
-                      for r, o in zip(revs, ords)]
-            srt = sorted(profit)
-            results.append({
-                "name": alt["name"],
-                "expected": round(statistics.fmean(profit), 2),
-                "volatility": round(statistics.pstdev(profit), 2),
-                "var5": round(_percentile(srt, 5), 2),
-                "loss_probability": round(sum(1 for p in profit if p < 0) / len(profit) * 100, 2),
-                "p5": round(_percentile(srt, 5), 2),
-                "p95": round(_percentile(srt, 95), 2),
-                "min": round(min(profit), 2),
-                "max": round(max(profit), 2),
-                "first_five": [
-                    {"trial": i + 1, "revenue": round(revs[i], 2),
-                     "orders": int(round(ords[i])),
-                     "unit_cost": alt["unit_cost"], "fixed_cost": alt["fixed_cost"],
-                     "profit": round(profit[i], 2)}
-                    for i in range(min(5, iterations))
-                ],
-            })
-    return results
-
-
-def run_decision_analysis(alternatives, probabilities, discount_factor=1.0):
-    payoff = {}
-    for alt in alternatives:
-        margin = (alt["revenue"] * discount_factor) - alt["unit_cost"]
-        payoff[alt["name"]] = [
-            round(margin * (alt["orders"] * mult) - alt["fixed_cost"], 2)
-            for _, mult in STATES
-        ]
-    best_per_state = [max(payoff[name][j] for name in payoff) for j in range(len(STATES))]
-    regret = {name: [round(best_per_state[j] - payoff[name][j], 2)
-                     for j in range(len(STATES))] for name in payoff}
-    criteria = {}
-    for name in payoff:
-        criteria[name] = {
-            "maximax": max(payoff[name]),
-            "maximin": min(payoff[name]),
-            "max_regret": max(regret[name]),
-            "emv": round(sum(payoff[name][j] * probabilities[j]
-                             for j in range(len(STATES))), 2),
-        }
-    winners = {
-        "maximax": max(criteria, key=lambda n: criteria[n]["maximax"]),
-        "maximin": max(criteria, key=lambda n: criteria[n]["maximin"]),
-        "minimax_regret": min(criteria, key=lambda n: criteria[n]["max_regret"]),
-        "emv": max(criteria, key=lambda n: criteria[n]["emv"]),
-    }
-    return payoff, regret, criteria, winners
-
-
-def calculate(payload):
-    alternatives = payload.get("alternatives") or DEFAULT_ALTERNATIVES
-    settings = {**DEFAULT_SETTINGS, **(payload.get("settings") or {})}
-
-    cleaned, seen = [], set()
-    for alt in alternatives:
-        name = str(alt.get("name", "")).strip()
-        if not name:
-            raise ValueError("Alternative names cannot be empty.")
-        if name in seen:
-            raise ValueError("Alternative names must be unique.")
-        seen.add(name)
-        row = {"name": name}
-        for key in ("revenue", "std", "orders", "unit_cost", "fixed_cost"):
-            try:
-                row[key] = float(alt[key])
-            except (KeyError, TypeError, ValueError):
-                raise ValueError(f"All numeric cells must contain valid numbers ({name}).")
-        if row["orders"] < 0:
-            raise ValueError("Baseline Orders cannot be negative.")
-        if row["std"] < 0:
-            raise ValueError("Risk / Std Dev cannot be negative.")
-        cleaned.append(row)
-    if not cleaned:
-        raise ValueError("At least one alternative is required.")
-
-    iterations = max(10, min(200000, int(settings["iterations"])))
-    seed = int(settings["seed"])
-    demand_min = float(settings["demand_min"]) / 100.0
-    demand_max = float(settings["demand_max"]) / 100.0
-    if demand_min >= demand_max:
-        raise ValueError("Minimum demand must be lower than maximum demand.")
-    probs = [float(settings["p_high"]) / 100.0,
-             float(settings["p_moderate"]) / 100.0,
-             float(settings["p_low"]) / 100.0]
-    if abs(sum(probs) - 1.0) > 1e-9:
-        raise ValueError("State probabilities must total 100%.")
-
-    promo_discount = max(0.0, min(80.0, float(settings.get("promo_discount", 0))))
-    discount_factor = 1.0 - (promo_discount / 100.0)
-
-    mc = run_monte_carlo(cleaned, iterations, seed, demand_min, demand_max, discount_factor)
-    ranking = sorted(mc, key=lambda r: r["expected"], reverse=True)
-    for i, row in enumerate(ranking):
-        row["rank"] = i + 1
-    payoff, regret, criteria, winners = run_decision_analysis(cleaned, probs, discount_factor)
-
-    return {
-        "alternatives": cleaned,
-        "settings": {**settings, "iterations": iterations, "seed": seed, "promo_discount": promo_discount},
-        "monte_carlo": mc,
-        "ranking": [{"rank": r["rank"], "name": r["name"], "expected": r["expected"]}
-                    for r in ranking],
-        "recommended": ranking[0]["name"],
-        "payoff": payoff,
-        "regret": regret,
-        "criteria": criteria,
-        "winners": winners,
-        "numpy": np is not None,
-    }
-
-
-# --------------------------------------------------------------------------
-# Frontend — embedded HTML/CSS/JS
-# --------------------------------------------------------------------------
 HTML = r"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
@@ -250,7 +91,7 @@ html,body{height:100%;overflow:hidden}
 body{background:var(--bg);color:var(--ink);font-size:18px;line-height:1.45;
   font-family:"Inter","Geist","Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
   -webkit-font-smoothing:antialiased}
-/* ---------- Sidebar (fixed; only the right side scrolls) ---------- */
+/* ---------- Sidebar ---------- */
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:268px;height:100vh;
   background:var(--sidebar);border-right:1px solid var(--border);z-index:50;
   display:flex;flex-direction:column;padding:30px 18px 28px;overflow-y:auto}
@@ -325,7 +166,6 @@ body{background:var(--bg);color:var(--ink);font-size:18px;line-height:1.45;
 .metric .value{font-size:31px;font-weight:700;margin:10px 0 8px}
 .metric .note{font-size:13px;color:var(--green)}
 .metric .note.plain{color:var(--muted)}
-/* Sensitivity Simulator Bar */
 .sim-panel{margin-top:16px;padding:20px 26px;display:flex;align-items:center;justify-content:space-between;gap:28px;flex-wrap:wrap}
 .sim-info{flex:1;min-width:260px}
 .sim-info .panel-title{font-size:16px;display:flex;align-items:center;gap:10px}
@@ -512,23 +352,18 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;
 .manual-formula{font-size:17px;font-weight:700;margin-top:9px}
 .hidden{display:none!important}
 
-/* ---------- Print / PDF Export Styles ---------- */
 @media print {
   html,body{height:auto!important;overflow:visible!important;background:#fff!important}
   #sidebar,.head-right,.steps,.sim-panel,.expander,.btn,.btn-ghost{display:none!important}
   #content{margin-left:0!important;height:auto!important;overflow:visible!important;padding:10px!important}
   .panel{box-shadow:none!important;break-inside:avoid;margin-bottom:14px}
 }
-
-/* ---------- Motion & effects ---------- */
 body,#sidebar,#content,.panel,.step,.nav-item,.calc-tab,.btn,.btn-ghost,.tool-btn,.expander,
 .icon-btn,.live-pill,.ready-pill,.badge,input,textarea,.data-table td,.calc-table td,.tech-card{
   transition:background-color .28s ease,border-color .28s ease,color .28s ease,
     box-shadow .28s ease,transform .22s ease,filter .22s ease,opacity .28s ease}
 .page-anim{animation:pageIn .45s cubic-bezier(.22,.8,.3,1) both}
 @keyframes pageIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-@keyframes barGrow{from{width:0}to{width:var(--width)}}
-@keyframes whiskerIn{from{opacity:0}to{opacity:1}}
 @keyframes livePulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}}
 .live-pill::before{display:inline-block;animation:livePulse 1.8s ease-in-out infinite}
 .panel:hover{transform:translateY(-2px);box-shadow:var(--shadow-hover);border-color:var(--faint)}
@@ -550,7 +385,6 @@ input[type=range]::-webkit-slider-thumb{transition:transform .18s ease,box-shado
 input[type=range]:hover::-webkit-slider-thumb{transform:scale(1.25);
   box-shadow:0 0 0 5px var(--accent-soft)}
 
-/* ---------- Responsive: narrower windows / browser zoom ---------- */
 @media (max-width:1600px){
   .donut-wrap{gap:28px}
   .donut-box{width:280px;height:280px}
@@ -596,9 +430,6 @@ input[type=range]:hover::-webkit-slider-thumb{transform:scale(1.25);
   .method-row{flex-wrap:wrap}
   .method-row .m-label{width:auto}
 }
-@media (prefers-reduced-motion: reduce){
-  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
-}
 </style>
 </head>
 <body>
@@ -607,6 +438,8 @@ input[type=range]:hover::-webkit-slider-thumb{transform:scale(1.25);
 <script>
 "use strict";
 const DEFAULTS = __DEFAULTS_JSON__;
+const STATES = [["High", 1.25], ["Moderate", 1.00], ["Low", 0.75]];
+
 const state = {
   page: "executive",
   theme: "light",
@@ -618,6 +451,7 @@ const state = {
   baselineWinner: null,
   calcTab: "monte-carlo",
 };
+
 const NAV = [
   ["executive", "▦", "Executive overview"],
   ["problem", "01", "Problem definition"],
@@ -632,6 +466,7 @@ const HEADERS = {
   techniques: ["Decision techniques", "Configure the methods and assumptions used to evaluate each alternative."],
   calculations: ["Detailed calculations", "Inspect how Monte Carlo and decision-analysis outputs are calculated and verified."],
 };
+
 const $ = (s, el) => (el || document).querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money = v => (v < 0 ? "-$" : "$") + Math.abs(Math.round(v)).toLocaleString("en-US");
@@ -646,17 +481,195 @@ function companyInitials(name) {
   return (words[0][0] + words[1][0]).toUpperCase();
 }
 
-async function calculate() {
-  const res = await fetch("/api/calculate", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({alternatives: state.alternatives, settings: state.settings}),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || "Calculation failed.");
-  state.results = data;
-  if (!state.baselineWinner) state.baselineWinner = data.recommended;
-  return data;
+/* ---------------- Pure-JS Calculation Engine ---------------- */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
+
+function makeNormal(rng) {
+  let spare = null;
+  return function(mean, std) {
+    if (spare !== null) {
+      const val = spare;
+      spare = null;
+      return mean + std * val;
+    }
+    let u, v, s;
+    do {
+      u = rng() * 2 - 1;
+      v = rng() * 2 - 1;
+      s = u * u + v * v;
+    } while (s >= 1 || s === 0);
+    const mul = Math.sqrt(-2.0 * Math.log(s) / s);
+    spare = v * mul;
+    return mean + std * (u * mul);
+  };
+}
+
+function percentile(sortedVals, q) {
+  if (!sortedVals.length) return 0.0;
+  const pos = (sortedVals.length - 1) * (q / 100.0);
+  const lo = Math.floor(pos), hi = Math.ceil(pos);
+  if (lo === hi) return sortedVals[lo];
+  return sortedVals[lo] + (sortedVals[hi] - sortedVals[lo]) * (pos - lo);
+}
+
+function runMonteCarlo(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor) {
+  const rng = mulberry32(seed);
+  const randNormal = makeNormal(rng);
+  const results = [];
+
+  for (const alt of alternatives) {
+    const effRev = alt.revenue * discountFactor;
+    const effStd = alt.std * discountFactor;
+    const profits = new Float64Array(iterations);
+    const firstFive = [];
+    let sumProfit = 0;
+    let lossCount = 0;
+
+    for (let i = 0; i < iterations; i++) {
+      const simRev = randNormal(effRev, effStd / 10.0);
+      const simOrd = (demandMinPct + rng() * (demandMaxPct - demandMinPct)) * alt.orders;
+      const p = (simRev - alt.unit_cost) * simOrd - alt.fixed_cost;
+      profits[i] = p;
+      sumProfit += p;
+      if (p < 0) lossCount++;
+      if (i < 5) {
+        firstFive.push({
+          trial: i + 1,
+          revenue: Math.round(simRev * 100) / 100,
+          orders: Math.round(simOrd),
+          unit_cost: alt.unit_cost,
+          fixed_cost: alt.fixed_cost,
+          profit: Math.round(p * 100) / 100,
+        });
+      }
+    }
+
+    const expected = sumProfit / iterations;
+    let sqDiffSum = 0;
+    for (let i = 0; i < iterations; i++) {
+      const d = profits[i] - expected;
+      sqDiffSum += d * d;
+    }
+    const volatility = Math.sqrt(sqDiffSum / iterations);
+    const sorted = Array.from(profits).sort((a, b) => a - b);
+
+    results.push({
+      name: alt.name,
+      expected: Math.round(expected * 100) / 100,
+      volatility: Math.round(volatility * 100) / 100,
+      var5: Math.round(percentile(sorted, 5) * 100) / 100,
+      loss_probability: Math.round((lossCount / iterations) * 10000) / 100,
+      p5: Math.round(percentile(sorted, 5) * 100) / 100,
+      p95: Math.round(percentile(sorted, 95) * 100) / 100,
+      min: Math.round(sorted[0] * 100) / 100,
+      max: Math.round(sorted[sorted.length - 1] * 100) / 100,
+      first_five: firstFive,
+    });
+  }
+  return results;
+}
+
+function runDecisionAnalysis(alternatives, probabilities, discountFactor) {
+  const payoff = {};
+  for (const alt of alternatives) {
+    const margin = (alt.revenue * discountFactor) - alt.unit_cost;
+    payoff[alt.name] = STATES.map(([, mult]) =>
+      Math.round((margin * (alt.orders * mult) - alt.fixed_cost) * 100) / 100
+    );
+  }
+  const bestPerState = STATES.map((_, j) =>
+    Math.max(...Object.keys(payoff).map(name => payoff[name][j]))
+  );
+  const regret = {};
+  for (const name of Object.keys(payoff)) {
+    regret[name] = STATES.map((_, j) =>
+      Math.round((bestPerState[j] - payoff[name][j]) * 100) / 100
+    );
+  }
+  const criteria = {};
+  for (const name of Object.keys(payoff)) {
+    const emv = payoff[name].reduce((acc, val, j) => acc + val * probabilities[j], 0);
+    criteria[name] = {
+      maximax: Math.max(...payoff[name]),
+      maximin: Math.min(...payoff[name]),
+      max_regret: Math.max(...regret[name]),
+      emv: Math.round(emv * 100) / 100,
+    };
+  }
+  const names = Object.keys(criteria);
+  const winners = {
+    maximax: names.reduce((a, b) => criteria[a].maximax >= criteria[b].maximax ? a : b),
+    maximin: names.reduce((a, b) => criteria[a].maximin >= criteria[b].maximin ? a : b),
+    minimax_regret: names.reduce((a, b) => criteria[a].max_regret <= criteria[b].max_regret ? a : b),
+    emv: names.reduce((a, b) => criteria[a].emv >= criteria[b].emv ? a : b),
+  };
+  return { payoff, regret, criteria, winners };
+}
+
+async function calculate() {
+  const cleaned = [], seen = new Set();
+  for (const alt of state.alternatives) {
+    const name = String(alt.name || "").trim();
+    if (!name) throw new Error("Alternative names cannot be empty.");
+    if (seen.has(name)) throw new Error("Alternative names must be unique.");
+    seen.add(name);
+    const row = { name };
+    for (const key of ["revenue", "std", "orders", "unit_cost", "fixed_cost"]) {
+      const v = Number(alt[key]);
+      if (!Number.isFinite(v)) throw new Error(`All numeric cells must contain valid numbers (${name}).`);
+      row[key] = v;
+    }
+    if (row.orders < 0) throw new Error("Baseline Orders cannot be negative.");
+    if (row.std < 0) throw new Error("Risk / Std Dev cannot be negative.");
+    cleaned.push(row);
+  }
+  if (!cleaned.length) throw new Error("At least one alternative is required.");
+
+  const s = state.settings;
+  const iterations = Math.max(10, Math.min(200000, parseInt(s.iterations, 10) || 1000));
+  const seed = parseInt(s.seed, 10) || 42;
+  const demandMin = Number(s.demand_min) / 100.0;
+  const demandMax = Number(s.demand_max) / 100.0;
+  if (demandMin >= demandMax) throw new Error("Minimum demand must be lower than maximum demand.");
+
+  const probs = [Number(s.p_high) / 100.0, Number(s.p_moderate) / 100.0, Number(s.p_low) / 100.0];
+  if (Math.abs(probs.reduce((a, b) => a + b, 0) - 1.0) > 1e-9) {
+    throw new Error("State probabilities must total 100%.");
+  }
+
+  const promoDiscount = Math.max(0.0, Math.min(80.0, Number(s.promo_discount || 0)));
+  const discountFactor = 1.0 - (promoDiscount / 100.0);
+
+  const mc = runMonteCarlo(cleaned, iterations, seed, demandMin, demandMax, discountFactor);
+  const ranking = [...mc].sort((a, b) => b.expected - a.expected);
+  ranking.forEach((row, i) => { row.rank = i + 1; });
+
+  const { payoff, regret, criteria, winners } = runDecisionAnalysis(cleaned, probs, discountFactor);
+
+  state.results = {
+    alternatives: cleaned,
+    settings: { ...s, iterations, seed, promo_discount: promoDiscount },
+    monte_carlo: mc,
+    ranking: ranking.map(r => ({ rank: r.rank, name: r.name, expected: r.expected })),
+    recommended: ranking[0].name,
+    payoff,
+    regret,
+    criteria,
+    winners,
+  };
+  if (!state.baselineWinner) state.baselineWinner = state.results.recommended;
+  return state.results;
+}
+
 function mcOf(name) { return state.results.monte_carlo.find(r => r.name === name); }
 function altIndex(name) { return state.alternatives.findIndex(a => a.name === name); }
 
@@ -768,7 +781,7 @@ function onSimDiscount(val) {
       await calculate();
       render(false);
     } catch (e) {}
-  }, 120);
+  }, 80);
 }
 
 /* ---------------- Executive Overview ---------------- */
@@ -1245,89 +1258,11 @@ function toggleTheme() {
 </html>
 """
 
+defaults_json = json.dumps({
+    "problem": DEFAULT_PROBLEM,
+    "alternatives": DEFAULT_ALTERNATIVES,
+    "settings": DEFAULT_SETTINGS,
+})
 
-# --------------------------------------------------------------------------
-# Local server (standard library only, bound to 127.0.0.1)
-# --------------------------------------------------------------------------
-def _page_html():
-    defaults = json.dumps({
-        "problem": DEFAULT_PROBLEM,
-        "alternatives": DEFAULT_ALTERNATIVES,
-        "settings": DEFAULT_SETTINGS,
-    })
-    return HTML.replace("__DEFAULTS_JSON__", defaults).encode("utf-8")
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "dss_project_v/1.0"
-
-    def log_message(self, *args):  # keep the console clean
-        pass
-
-    def _send(self, code, body, content_type):
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            self._send(200, _page_html(), "text/html; charset=utf-8")
-        elif self.path == "/favicon.ico":
-            self._send(204, b"", "image/x-icon")
-        else:
-            self._send(404, b"Not found", "text/plain; charset=utf-8")
-
-    def do_POST(self):
-        if self.path != "/api/calculate":
-            self._send(404, b'{"error": "Not found"}', "application/json")
-            return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            result = calculate(payload)
-            self._send(200, json.dumps(result).encode("utf-8"), "application/json")
-        except ValueError as exc:
-            self._send(400, json.dumps({"error": str(exc)}).encode("utf-8"),
-                       "application/json")
-        except Exception as exc:  # pragma: no cover
-            self._send(500, json.dumps({"error": f"Calculation failed: {exc}"}).encode("utf-8"),
-                       "application/json")
-
-
-def _free_port(preferred):
-    for port in (preferred, 0):
-        try:
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", port))
-                return sock.getsockname()[1]
-        except OSError:
-            continue
-    raise RuntimeError("No free local port available.")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="dss_project_v — Black Friday Executive DSS")
-    parser.add_argument("--port", type=int, default=8765, help="local port (default 8765)")
-    parser.add_argument("--no-browser", action="store_true",
-                        help="do not open the browser automatically")
-    args = parser.parse_args()
-
-    port = _free_port(args.port)
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"{TITLE} running at {url}  (Ctrl+C to stop)")
-    if not args.no_browser:
-        threading.Timer(0.6, webbrowser.open, args=(url,)).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        server.server_close()
-
-
-if __name__ == "__main__":
-    main()
+rendered_html = HTML.replace("__DEFAULTS_JSON__", defaults_json)
+components.html(rendered_html, height=1050, scrolling=False)
