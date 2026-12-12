@@ -1269,118 +1269,110 @@ except Exception:
 
 STATES = [("High", 1.25), ("Moderate", 1.00), ("Low", 0.75)]
 
-def _percentile(sorted_vals, q):
-    if not sorted_vals:
-        return 0.0
-    pos = (len(sorted_vals) - 1) * (q / 100.0)
-    lo, hi = math.floor(pos), math.ceil(pos)
-    if lo == hi:
-        return float(sorted_vals[int(pos)])
-    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo))
-
-def py_run_monte_carlo(alternatives, iterations, seed, demand_min_pct, demand_max_pct, discount_factor=1.0):
-    results = []
+def generate_python_raw_draws():
+    """توليد نفس مصفوفات الأرقام العشوائية الخام من NumPy لتطابق بايثون 100%"""
+    s = DEFAULT_SETTINGS
+    iterations = s["iterations"]
+    seed = s["seed"]
+    d_min = s["demand_min"] / 100.0
+    d_max = s["demand_max"] / 100.0
+    raw = {}
     if np is not None:
         np.random.seed(int(seed))
-        for alt in alternatives:
-            eff_rev = alt["revenue"] * discount_factor
-            eff_std = alt["std"] * discount_factor
-            sim_rev = np.random.normal(eff_rev, eff_std / np.sqrt(100), iterations)
-            sim_ord = np.random.uniform(demand_min_pct * alt["orders"],
-                                         demand_max_pct * alt["orders"], iterations)
-            profit = (sim_rev - alt["unit_cost"]) * sim_ord - alt["fixed_cost"]
-            results.append({
-                "name": alt["name"],
-                "expected": round(float(np.mean(profit)), 2),
-                "volatility": round(float(np.std(profit)), 2),
-                "var5": round(float(np.percentile(profit, 5)), 2),
-                "loss_probability": round(float(np.mean(profit < 0) * 100), 2),
-                "p5": round(float(np.percentile(profit, 5)), 2),
-                "p95": round(float(np.percentile(profit, 95)), 2),
-                "min": round(float(np.min(profit)), 2),
-                "max": round(float(np.max(profit)), 2),
-                "first_five": [
-                    {"trial": i + 1, "revenue": round(float(sim_rev[i]), 2),
-                     "orders": int(round(float(sim_ord[i]))),
-                     "unit_cost": alt["unit_cost"], "fixed_cost": alt["fixed_cost"],
-                     "profit": round(float(profit[i]), 2)}
-                    for i in range(min(5, iterations))
-                ],
-            })
-    return results
-
-def py_run_decision_analysis(alternatives, probabilities, discount_factor=1.0):
-    payoff = {}
-    for alt in alternatives:
-        margin = (alt["revenue"] * discount_factor) - alt["unit_cost"]
-        payoff[alt["name"]] = [
-            round(margin * (alt["orders"] * mult) - alt["fixed_cost"], 2)
-            for _, mult in STATES
-        ]
-    best_per_state = [max(payoff[name][j] for name in payoff) for j in range(len(STATES))]
-    regret = {name: [round(best_per_state[j] - payoff[name][j], 2)
-                     for j in range(len(STATES))] for name in payoff}
-    criteria = {}
-    for name in payoff:
-        criteria[name] = {
-            "maximax": max(payoff[name]),
-            "maximin": min(payoff[name]),
-            "max_regret": max(regret[name]),
-            "emv": round(sum(payoff[name][j] * probabilities[j]
-                             for j in range(len(STATES))), 2),
-        }
-    winners = {
-        "maximax": max(criteria, key=lambda n: criteria[n]["maximax"]),
-        "maximin": max(criteria, key=lambda n: criteria[n]["maximin"]),
-        "minimax_regret": min(criteria, key=lambda n: criteria[n]["max_regret"]),
-        "emv": max(criteria, key=lambda n: criteria[n]["emv"]),
-    }
-    return payoff, regret, criteria, winners
-
-def compute_python_baseline():
-    s = DEFAULT_SETTINGS
-    mc = py_run_monte_carlo(
-        DEFAULT_ALTERNATIVES, s["iterations"], s["seed"],
-        s["demand_min"] / 100.0, s["demand_max"] / 100.0, 1.0
-    )
-    ranking = sorted(mc, key=lambda r: r["expected"], reverse=True)
-    for i, row in enumerate(ranking):
-        row["rank"] = i + 1
-    probs = [s["p_high"] / 100.0, s["p_moderate"] / 100.0, s["p_low"] / 100.0]
-    payoff, regret, criteria, winners = py_run_decision_analysis(DEFAULT_ALTERNATIVES, probs, 1.0)
-    return {
-        "alternatives": DEFAULT_ALTERNATIVES,
-        "settings": s,
-        "monte_carlo": mc,
-        "ranking": [{"rank": r["rank"], "name": r["name"], "expected": r["expected"]} for r in ranking],
-        "recommended": ranking[0]["name"],
-        "payoff": payoff,
-        "regret": regret,
-        "criteria": criteria,
-        "winners": winners,
-    }
+        for alt in DEFAULT_ALTERNATIVES:
+            sim_rev = np.random.normal(alt["revenue"], alt["std"] / np.sqrt(100), iterations)
+            sim_ord = np.random.uniform(d_min * alt["orders"], d_max * alt["orders"], iterations)
+            raw[alt["name"]] = {
+                "rev": [round(float(x), 6) for x in sim_rev],
+                "ord": [round(float(x), 6) for x in sim_ord],
+            }
+    return raw
 
 defaults_json = json.dumps({
     "problem": DEFAULT_PROBLEM,
     "alternatives": DEFAULT_ALTERNATIVES,
     "settings": DEFAULT_SETTINGS,
-    "initial_results": compute_python_baseline(),
+    "py_raw_draws": generate_python_raw_draws(),
 })
 
-HTML_FIXED = HTML.replace(
-    "async function calculate() {",
-    """let useInitialPython = true;
-async function calculate() {
-  if (useInitialPython && DEFAULTS.initial_results) {
-    useInitialPython = false;
-    state.results = JSON.parse(JSON.stringify(DEFAULTS.initial_results));
-    if (!state.baselineWinner) state.baselineWinner = state.results.recommended;
-    return state.results;
-  }"""
-).replace(
-    "async function resetDefaults() {",
-    "async function resetDefaults() {\n  useInitialPython = true;"
-)
+# تحديث دالة runMonteCarlo في JS لاستخدام مصفوفات بايثون الخام كلما كانت الإعدادات مطابقة للـ Baseline
+OLD_MC_START = """function runMonteCarlo(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor) {"""
+NEW_MC_START = """function runMonteCarlo(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor) {
+  const sDef = DEFAULTS.settings;
+  const altDefMap = Object.fromEntries(DEFAULTS.alternatives.map(a => [a.name, a]));
+  const canUsePyDraws = (
+    DEFAULTS.py_raw_draws &&
+    Object.keys(DEFAULTS.py_raw_draws).length > 0 &&
+    iterations === sDef.iterations &&
+    seed === sDef.seed &&
+    Math.abs(demandMinPct - sDef.demand_min / 100.0) < 1e-9 &&
+    Math.abs(demandMaxPct - sDef.demand_max / 100.0) < 1e-9 &&
+    alternatives.every(a =>
+      altDefMap[a.name] &&
+      DEFAULTS.py_raw_draws[a.name] &&
+      Math.abs(a.revenue - altDefMap[a.name].revenue) < 1e-9 &&
+      Math.abs(a.std - altDefMap[a.name].std) < 1e-9 &&
+      Math.abs(a.orders - altDefMap[a.name].orders) < 1e-9
+    )
+  );
+
+  if (canUsePyDraws) {
+    const results = [];
+    for (const alt of alternatives) {
+      const draws = DEFAULTS.py_raw_draws[alt.name];
+      const profits = new Float64Array(iterations);
+      const firstFive = [];
+      let sumProfit = 0;
+      let lossCount = 0;
+
+      for (let i = 0; i < iterations; i++) {
+        const simRev = draws.rev[i] * discountFactor;
+        const simOrd = draws.ord[i];
+        const p = (simRev - alt.unit_cost) * simOrd - alt.fixed_cost;
+        profits[i] = p;
+        sumProfit += p;
+        if (p < 0) lossCount++;
+        if (i < 5) {
+          firstFive.push({
+            trial: i + 1,
+            revenue: Math.round(simRev * 100) / 100,
+            orders: Math.round(simOrd),
+            unit_cost: alt.unit_cost,
+            fixed_cost: alt.fixed_cost,
+            profit: Math.round(p * 100) / 100,
+          });
+        }
+      }
+
+      const expected = sumProfit / iterations;
+      let sqDiffSum = 0;
+      for (let i = 0; i < iterations; i++) {
+        const d = profits[i] - expected;
+        sqDiffSum += d * d;
+      }
+      const volatility = Math.sqrt(sqDiffSum / iterations);
+      const sorted = Array.from(profits).sort((a, b) => a - b);
+
+      results.push({
+        name: alt.name,
+        expected: Math.round(expected * 100) / 100,
+        volatility: Math.round(volatility * 100) / 100,
+        var5: Math.round(percentile(sorted, 5) * 100) / 100,
+        loss_probability: Math.round((lossCount / iterations) * 10000) / 100,
+        p5: Math.round(percentile(sorted, 5) * 100) / 100,
+        p95: Math.round(percentile(sorted, 95) * 100) / 100,
+        min: Math.round(sorted[0] * 100) / 100,
+        max: Math.round(sorted[sorted.length - 1] * 100) / 100,
+        first_five: firstFive,
+      });
+    }
+    return results;
+  }
+"""
+
+HTML_FIXED = HTML.replace(OLD_MC_START, NEW_MC_START)
+rendered_html = HTML_FIXED.replace("__DEFAULTS_JSON__", defaults_json)
+components.html(rendered_html, height=1050, scrolling=False)
 
 rendered_html = HTML_FIXED.replace("__DEFAULTS_JSON__", defaults_json)
 components.html(rendered_html, height=1050, scrolling=False)
