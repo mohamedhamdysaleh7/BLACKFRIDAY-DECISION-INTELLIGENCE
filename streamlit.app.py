@@ -1258,11 +1258,129 @@ function toggleTheme() {
 </html>
 """
 
+import math
+import statistics
+import random
+
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+STATES = [("High", 1.25), ("Moderate", 1.00), ("Low", 0.75)]
+
+def _percentile(sorted_vals, q):
+    if not sorted_vals:
+        return 0.0
+    pos = (len(sorted_vals) - 1) * (q / 100.0)
+    lo, hi = math.floor(pos), math.ceil(pos)
+    if lo == hi:
+        return float(sorted_vals[int(pos)])
+    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo))
+
+def py_run_monte_carlo(alternatives, iterations, seed, demand_min_pct, demand_max_pct, discount_factor=1.0):
+    results = []
+    if np is not None:
+        np.random.seed(int(seed))
+        for alt in alternatives:
+            eff_rev = alt["revenue"] * discount_factor
+            eff_std = alt["std"] * discount_factor
+            sim_rev = np.random.normal(eff_rev, eff_std / np.sqrt(100), iterations)
+            sim_ord = np.random.uniform(demand_min_pct * alt["orders"],
+                                         demand_max_pct * alt["orders"], iterations)
+            profit = (sim_rev - alt["unit_cost"]) * sim_ord - alt["fixed_cost"]
+            results.append({
+                "name": alt["name"],
+                "expected": round(float(np.mean(profit)), 2),
+                "volatility": round(float(np.std(profit)), 2),
+                "var5": round(float(np.percentile(profit, 5)), 2),
+                "loss_probability": round(float(np.mean(profit < 0) * 100), 2),
+                "p5": round(float(np.percentile(profit, 5)), 2),
+                "p95": round(float(np.percentile(profit, 95)), 2),
+                "min": round(float(np.min(profit)), 2),
+                "max": round(float(np.max(profit)), 2),
+                "first_five": [
+                    {"trial": i + 1, "revenue": round(float(sim_rev[i]), 2),
+                     "orders": int(round(float(sim_ord[i]))),
+                     "unit_cost": alt["unit_cost"], "fixed_cost": alt["fixed_cost"],
+                     "profit": round(float(profit[i]), 2)}
+                    for i in range(min(5, iterations))
+                ],
+            })
+    return results
+
+def py_run_decision_analysis(alternatives, probabilities, discount_factor=1.0):
+    payoff = {}
+    for alt in alternatives:
+        margin = (alt["revenue"] * discount_factor) - alt["unit_cost"]
+        payoff[alt["name"]] = [
+            round(margin * (alt["orders"] * mult) - alt["fixed_cost"], 2)
+            for _, mult in STATES
+        ]
+    best_per_state = [max(payoff[name][j] for name in payoff) for j in range(len(STATES))]
+    regret = {name: [round(best_per_state[j] - payoff[name][j], 2)
+                     for j in range(len(STATES))] for name in payoff}
+    criteria = {}
+    for name in payoff:
+        criteria[name] = {
+            "maximax": max(payoff[name]),
+            "maximin": min(payoff[name]),
+            "max_regret": max(regret[name]),
+            "emv": round(sum(payoff[name][j] * probabilities[j]
+                             for j in range(len(STATES))), 2),
+        }
+    winners = {
+        "maximax": max(criteria, key=lambda n: criteria[n]["maximax"]),
+        "maximin": max(criteria, key=lambda n: criteria[n]["maximin"]),
+        "minimax_regret": min(criteria, key=lambda n: criteria[n]["max_regret"]),
+        "emv": max(criteria, key=lambda n: criteria[n]["emv"]),
+    }
+    return payoff, regret, criteria, winners
+
+def compute_python_baseline():
+    s = DEFAULT_SETTINGS
+    mc = py_run_monte_carlo(
+        DEFAULT_ALTERNATIVES, s["iterations"], s["seed"],
+        s["demand_min"] / 100.0, s["demand_max"] / 100.0, 1.0
+    )
+    ranking = sorted(mc, key=lambda r: r["expected"], reverse=True)
+    for i, row in enumerate(ranking):
+        row["rank"] = i + 1
+    probs = [s["p_high"] / 100.0, s["p_moderate"] / 100.0, s["p_low"] / 100.0]
+    payoff, regret, criteria, winners = py_run_decision_analysis(DEFAULT_ALTERNATIVES, probs, 1.0)
+    return {
+        "alternatives": DEFAULT_ALTERNATIVES,
+        "settings": s,
+        "monte_carlo": mc,
+        "ranking": [{"rank": r["rank"], "name": r["name"], "expected": r["expected"]} for r in ranking],
+        "recommended": ranking[0]["name"],
+        "payoff": payoff,
+        "regret": regret,
+        "criteria": criteria,
+        "winners": winners,
+    }
+
 defaults_json = json.dumps({
     "problem": DEFAULT_PROBLEM,
     "alternatives": DEFAULT_ALTERNATIVES,
     "settings": DEFAULT_SETTINGS,
+    "initial_results": compute_python_baseline(),
 })
 
-rendered_html = HTML.replace("__DEFAULTS_JSON__", defaults_json)
+HTML_FIXED = HTML.replace(
+    "async function calculate() {",
+    """let useInitialPython = true;
+async function calculate() {
+  if (useInitialPython && DEFAULTS.initial_results) {
+    useInitialPython = false;
+    state.results = JSON.parse(JSON.stringify(DEFAULTS.initial_results));
+    if (!state.baselineWinner) state.baselineWinner = state.results.recommended;
+    return state.results;
+  }"""
+).replace(
+    "async function resetDefaults() {",
+    "async function resetDefaults() {\n  useInitialPython = true;"
+)
+
+rendered_html = HTML_FIXED.replace("__DEFAULTS_JSON__", defaults_json)
 components.html(rendered_html, height=1050, scrolling=False)
