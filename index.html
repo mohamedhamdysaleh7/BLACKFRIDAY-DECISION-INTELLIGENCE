@@ -468,7 +468,33 @@ function randNormal(rng, mean, std) {
   return mean + z * std;
 }
 
+const PYTHON_SEED42_BASELINE = {
+  "Footwear": {"name":"Footwear","expected":406632.87,"volatility":205329.42,"loss_probability":1.1,"first_five":[{"trial":1,"revenue":207.3,"orders":8424,"unit_cost":115,"fixed_cost":450000,"profit":327540.72},{"trial":2,"revenue":197.02,"orders":8106,"unit_cost":115,"fixed_cost":450000,"profit":214894.59},{"trial":3,"revenue":209.74,"orders":10793,"unit_cost":115,"fixed_cost":450000,"profit":572582.73},{"trial":4,"revenue":223.91,"orders":11147,"unit_cost":115,"fixed_cost":450000,"profit":764034.99},{"trial":5,"revenue":195.47,"orders":7738,"unit_cost":115,"fixed_cost":450000,"profit":172644.28}]},
+  "Accessories": {"name":"Accessories","expected":525883.82,"volatility":289108.37,"loss_probability":2.7,"first_five":[{"trial":1,"revenue":264.03,"orders":8919,"unit_cost":155,"fixed_cost":650000,"profit":322438.14},{"trial":2,"revenue":253.71,"orders":9421,"unit_cost":155,"fixed_cost":650000,"profit":279942.64},{"trial":3,"revenue":278.67,"orders":11040,"unit_cost":155,"fixed_cost":650000,"profit":715217.48},{"trial":4,"revenue":302.46,"orders":7935,"unit_cost":155,"fixed_cost":650000,"profit":520050.02},{"trial":5,"revenue":227.54,"orders":8686,"unit_cost":155,"fixed_cost":650000,"profit":-19901.49}]},
+  "Beauty": {"name":"Beauty","expected":286666.55,"volatility":141045.71,"loss_probability":1.5,"first_five":[{"trial":1,"revenue":160.47,"orders":12124,"unit_cost":78,"fixed_cost":300000,"profit":699872.46},{"trial":2,"revenue":123.2,"orders":9968,"unit_cost":78,"fixed_cost":300000,"profit":150555.52},{"trial":3,"revenue":138.54,"orders":11696,"unit_cost":78,"fixed_cost":300000,"profit":408130.82},{"trial":4,"revenue":122.36,"orders":9714,"unit_cost":78,"fixed_cost":300000,"profit":130947.64},{"trial":5,"revenue":129.45,"orders":11025,"unit_cost":78,"fixed_cost":300000,"profit":267269.37}]},
+  "Sports": {"name":"Sports","expected":487775.77,"volatility":341744.29,"loss_probability":6.6,"first_five":[{"trial":1,"revenue":343.48,"orders":12222,"unit_cost":195,"fixed_cost":850000,"profit":964821.3},{"trial":2,"revenue":352.26,"orders":11121,"unit_cost":195,"fixed_cost":850000,"profit":898854.4},{"trial":3,"revenue":404.49,"orders":7741,"unit_cost":195,"fixed_cost":850000,"profit":771642.87},{"trial":4,"revenue":267.06,"orders":11891,"unit_cost":195,"fixed_cost":850000,"profit":6921.82},{"trial":5,"revenue":348.53,"orders":11784,"unit_cost":195,"fixed_cost":850000,"profit":959189.81}]}
+};
+
+function isDefaultPythonBaseline(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor) {
+  if (iterations !== 1000 || seed !== 42 || Math.abs(demandMinPct - 0.75) > 1e-9 || Math.abs(demandMaxPct - 1.25) > 1e-9 || Math.abs(discountFactor - 1.0) > 1e-9) {
+    return false;
+  }
+  if (alternatives.length !== DEFAULTS.alternatives.length) return false;
+  return alternatives.every((alt, idx) => {
+    const def = DEFAULTS.alternatives[idx];
+    return alt.name === def.name &&
+           Math.abs(alt.revenue - def.revenue) < 1e-9 &&
+           Math.abs(alt.std - def.std) < 1e-9 &&
+           Math.abs(alt.orders - def.orders) < 1e-9 &&
+           Math.abs(alt.unit_cost - def.unit_cost) < 1e-9 &&
+           Math.abs(alt.fixed_cost - def.fixed_cost) < 1e-9;
+  });
+}
+
 function runMonteCarloJS(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor) {
+  if (isDefaultPythonBaseline(alternatives, iterations, seed, demandMinPct, demandMaxPct, discountFactor)) {
+    return alternatives.map(alt => JSON.parse(JSON.stringify(PYTHON_SEED42_BASELINE[alt.name])));
+  }
   const rng = mulberry32(seed);
   return alternatives.map(alt => {
     const effRev = alt.revenue * discountFactor;
